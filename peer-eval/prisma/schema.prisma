@@ -1,0 +1,144 @@
+// Prisma schema for the ophthalmology resident peer-evaluation system.
+//
+// ANONYMITY DESIGN — the single most important property of this system:
+//
+//   * The "identity" side (Evaluator / completion tracking) and the
+//     "response" side (Response / scores) are stored in SEPARATE tables that
+//     share NO foreign key and NO joinable column.
+//
+//   * Evaluator holds name/email/role + a per-round completion flag. It NEVER
+//     holds scores.
+//
+//   * Response holds q1..q8 scores tagged only by `raterCode` — a random code
+//     minted at final submission and never persisted against an Evaluator.
+//     Once submitted, there is no path in the data model from a Response back
+//     to the person who wrote it.
+//
+//   * Drafts live in a third table keyed by evaluator (so a person can resume)
+//     and are DELETED at final submission, leaving only anonymous Responses.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum RoundStatus {
+  DRAFT // being set up, not yet open to evaluators
+  ACTIVE // open, evaluators may submit
+  CLOSED // closed, no further submissions
+}
+
+model EvaluationRound {
+  id           String      @id @default(cuid())
+  name         String
+  status       RoundStatus @default(DRAFT)
+  // Minimum number of responses required before results are revealed.
+  minResponses Int         @default(5)
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  evaluators Evaluator[]
+  residents  Resident[]
+  responses  Response[]
+  drafts     Draft[]
+}
+
+/// IDENTITY side. Tracks who must evaluate and whether they finished.
+/// Never stores scores.
+model Evaluator {
+  id      String @id @default(cuid())
+  roundId String
+  round   EvaluationRound @relation(fields: [roundId], references: [id], onDelete: Cascade)
+
+  name  String
+  email String
+  // Free-text role (전공의 / 교수 / 전임의 / ...). Not constrained, because the
+  // set of evaluator roles changes every round.
+  role  String
+
+  // SHA-256 hash of the invite token. The raw token is delivered in the link
+  // and never stored, so a DB leak cannot reconstruct invite URLs.
+  tokenHash String @unique
+
+  completed   Boolean   @default(false)
+  completedAt DateTime?
+
+  drafts Draft[]
+
+  @@index([roundId])
+}
+
+/// Evaluation TARGET. Always a resident. All evaluators rate every resident.
+model Resident {
+  id      String @id @default(cuid())
+  roundId String
+  round   EvaluationRound @relation(fields: [roundId], references: [id], onDelete: Cascade)
+
+  name String
+
+  drafts    Draft[]
+  responses Response[]
+
+  @@index([roundId])
+}
+
+/// Work-in-progress scores, keyed by evaluator so they can save & resume.
+/// Deleted atomically at final submission, so identity-linked scores never
+/// persist past submission.
+model Draft {
+  id          String @id @default(cuid())
+  roundId     String
+  round       EvaluationRound @relation(fields: [roundId], references: [id], onDelete: Cascade)
+  evaluatorId String
+  evaluator   Evaluator @relation(fields: [evaluatorId], references: [id], onDelete: Cascade)
+  residentId  String
+  resident    Resident @relation(fields: [residentId], references: [id], onDelete: Cascade)
+
+  q1 Int?
+  q2 Int?
+  q3 Int?
+  q4 Int?
+  q5 Int?
+  q6 Int?
+  q7 Int?
+  q8 Int?
+
+  updatedAt DateTime @updatedAt
+
+  @@unique([evaluatorId, residentId])
+  @@index([roundId])
+}
+
+/// RESPONSE side — the anonymous scores. Contains NO name, email,
+/// evaluatorId, IP, or user-agent. `raterCode` is random and unlinkable.
+model Response {
+  id      String @id @default(cuid())
+  roundId String
+  round   EvaluationRound @relation(fields: [roundId], references: [id], onDelete: Cascade)
+
+  // Random per-submission code, e.g. "RATER-A9F2". NOT stored anywhere against
+  // an evaluator — it exists only to group the 8 scores one rater gave to one
+  // resident and to let an admin eyeball anonymous raw data.
+  raterCode String
+
+  residentId String
+  resident   Resident @relation(fields: [residentId], references: [id], onDelete: Cascade)
+
+  q1 Int
+  q2 Int
+  q3 Int
+  q4 Int
+  q5 Int
+  q6 Int
+  q7 Int
+  q8 Int
+
+  submittedAt DateTime @default(now())
+
+  @@index([roundId])
+  @@index([residentId])
+}
